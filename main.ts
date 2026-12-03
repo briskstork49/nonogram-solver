@@ -1,7 +1,15 @@
-// Nonogram solver: exact line analysis by dynamic programming, constraint
-// propagation to a fixed point, then depth-first search with propagation.
-// Deterministic: the search is bounded by node budgets counted in work, never
-// by the clock, so two runs on the same set give byte-identical output.
+// Nonogram solver.
+//
+// Pipeline per puzzle: exact line analysis by dynamic programming, driven
+// to a fixed point (propagation); then probing rounds — tentatively set an
+// unknown cell, propagate both ways, and keep what both branches agree on
+// (plus the forced value when one branch contradicts); then a depth-first
+// search with propagation over whatever ambiguous core remains.
+//
+// Deterministic by construction: no clock is ever read. Every loop is
+// bounded by counters of work (line analyses, probes, search nodes), so two
+// runs on the same set produce byte-identical output, and the whole set
+// stays well inside the wall budget even on a slower machine.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -31,6 +39,11 @@ function parsePuzzle(text: string): Puzzle {
   return { width, height, rows, cols };
 }
 
+// Work counter: every line analysis anywhere in the run adds one. Budgets
+// below are expressed in these units (and in probes / search nodes), never
+// in time.
+let workUsed = 0;
+
 // Analyse one line against its clue. Returns ok=false when no placement of
 // the blocks is consistent with the known cells; otherwise `out` holds, per
 // cell, FILLED/EMPTY when every consistent placement agrees, else UNKNOWN.
@@ -41,6 +54,7 @@ export function analyzeLine(
   cells: Int8Array,
   clue: number[],
 ): { ok: boolean; out: Int8Array } {
+  workUsed++;
   const n = cells.length;
   const m = clue.length;
   const out = new Int8Array(n);
@@ -178,56 +192,118 @@ function propagate(p: Puzzle, grid: Int8Array, seeds?: number[]): boolean {
   return true;
 }
 
+function countUnknown(grid: Int8Array): number {
+  let n = 0;
+  for (const v of grid) if (v === UNKNOWN) n++;
+  return n;
+}
+
+// One probing pass: for each unknown cell (row-major), propagate both of
+// its values on copies of the grid. A branch that contradicts fixes the
+// cell to the other value; cells both branches agree on are forced too.
+// Returns how many cells this pass fixed. Stops early once `probeCap`
+// probes were spent.
+function probePass(
+  p: Puzzle,
+  grid: Int8Array,
+  probeCap: number,
+  spent: { probes: number },
+): number {
+  const W = p.width;
+  const H = p.height;
+  let fixed = 0;
+  for (let idx = 0; idx < grid.length; idx++) {
+    if (grid[idx] !== UNKNOWN) continue;
+    if (spent.probes >= probeCap) break;
+    spent.probes++;
+    const r = Math.floor(idx / W);
+    const c = idx % W;
+    const g1 = grid.slice();
+    g1[idx] = FILLED;
+    const ok1 = propagate(p, g1, [r, H + c]);
+    const g2 = grid.slice();
+    g2[idx] = EMPTY;
+    const ok2 = propagate(p, g2, [r, H + c]);
+    if (!ok1 && !ok2) return fixed; // inconsistent state; caller falls back
+    if (!ok1 || !ok2) {
+      grid[idx] = !ok1 ? EMPTY : FILLED;
+      propagate(p, grid, [r, H + c]);
+      fixed++;
+      continue;
+    }
+    const seeds = new Set<number>();
+    let changed = 0;
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === UNKNOWN && g1[i] !== UNKNOWN && g1[i] === g2[i]) {
+        grid[i] = g1[i]!;
+        seeds.add(Math.floor(i / W));
+        seeds.add(H + (i % W));
+        changed++;
+      }
+    }
+    if (changed > 0) {
+      propagate(p, grid, [...seeds]);
+      fixed += changed;
+    }
+  }
+  return fixed;
+}
+
 class BudgetOut extends Error {}
 
-interface SearchState {
-  nodes: number;
-  budget: number;
-}
-
-// Pick the unknown cell whose row and column hold the fewest unknowns left:
-// it is the most constrained, so a wrong guess contradicts soonest.
-function branchCell(p: Puzzle, grid: Int8Array): number {
-  const { width: Wd, height: Ht } = p;
-  const rowU = new Int32Array(Ht);
-  const colU = new Int32Array(Wd);
-  for (let r = 0; r < Ht; r++)
-    for (let c = 0; c < Wd; c++)
-      if (grid[r * Wd + c] === UNKNOWN) {
-        rowU[r]!++;
-        colU[c]!++;
-      }
-  let best = -1;
-  let bestScore = Infinity;
-  for (let r = 0; r < Ht; r++) {
-    if (rowU[r] === 0) continue;
-    for (let c = 0; c < Wd; c++) {
-      if (grid[r * Wd + c] !== UNKNOWN) continue;
-      const score = rowU[r]! + colU[c]!;
-      if (score < bestScore) {
-        bestScore = score;
-        best = r * Wd + c;
+// Depth-first search with propagation over the remaining ambiguous core.
+// Branches on the unknown cell whose row and column hold the fewest
+// unknowns left: a wrong guess there contradicts soonest.
+function dfsFinish(
+  p: Puzzle,
+  grid: Int8Array,
+  nodeBudget: number,
+): Int8Array | null {
+  const W = p.width;
+  const H = p.height;
+  const st = { nodes: 0 };
+  const rec = (g: Int8Array): Int8Array | null => {
+    const rowU = new Int32Array(H);
+    const colU = new Int32Array(W);
+    for (let r = 0; r < H; r++)
+      for (let c = 0; c < W; c++)
+        if (g[r * W + c] === UNKNOWN) {
+          rowU[r]!++;
+          colU[c]!++;
+        }
+    let best = -1;
+    let bestScore = Infinity;
+    for (let r = 0; r < H; r++) {
+      if (rowU[r] === 0) continue;
+      for (let c = 0; c < W; c++) {
+        if (g[r * W + c] !== UNKNOWN) continue;
+        const s = rowU[r]! + colU[c]!;
+        if (s < bestScore) {
+          bestScore = s;
+          best = r * W + c;
+        }
       }
     }
-  }
-  return best;
-}
-
-function search(p: Puzzle, grid: Int8Array, st: SearchState): Int8Array | null {
-  const branch = branchCell(p, grid);
-  if (branch === -1) return grid;
-  if (++st.nodes > st.budget) throw new BudgetOut();
-  const r = Math.floor(branch / p.width);
-  const c = branch % p.width;
-  for (const v of [FILLED, EMPTY]) {
-    const next = grid.slice();
-    next[branch] = v;
-    if (propagate(p, next, [r, p.height + c])) {
-      const solved = search(p, next, st);
-      if (solved) return solved;
+    if (best === -1) return g;
+    if (++st.nodes > nodeBudget) throw new BudgetOut();
+    const r = Math.floor(best / W);
+    const c = best % W;
+    for (const v of [FILLED, EMPTY]) {
+      const next = g.slice();
+      next[best] = v;
+      if (propagate(p, next, [r, H + c])) {
+        const res = rec(next);
+        if (res) return res;
+      }
     }
+    return null;
+  };
+  try {
+    return rec(grid);
+  } catch (e) {
+    if (e instanceof BudgetOut) return null;
+    throw e;
   }
-  return null;
 }
 
 function verify(p: Puzzle, grid: Int8Array): boolean {
@@ -259,20 +335,37 @@ function verify(p: Puzzle, grid: Int8Array): boolean {
   return true;
 }
 
-function solvePuzzle(p: Puzzle, budget: number): Int8Array {
-  const grid = new Int8Array(p.width * p.height);
-  const st: SearchState = { nodes: 0, budget };
-  try {
-    if (propagate(p, grid)) {
-      const solved = search(p, grid, st);
-      if (solved && verify(p, solved)) return solved;
-    }
-  } catch (e) {
-    if (!(e instanceof BudgetOut)) throw e;
+function solvePuzzle(p: Puzzle): Int8Array {
+  const area = p.width * p.height;
+  const grid = new Int8Array(area);
+  if (!propagate(p, grid)) return grid.fill(EMPTY);
+  // Set-level safety valve: once the run's total line analyses pass the
+  // ceiling, later puzzles settle for propagation alone, so the set as a
+  // whole can never approach the wall even on a much slower machine.
+  const rich = workUsed < 2_000_000;
+  // Probing rounds. A pass that fixes very little on a still-huge unknown
+  // set is a bad buy, so stop probing then and leave the work to the search.
+  const spent = { probes: 0 };
+  const probeCap = rich ? 6 * area : 0;
+  while (countUnknown(grid) > 0 && spent.probes < probeCap) {
+    const before = countUnknown(grid);
+    const fixed = probePass(p, grid, probeCap, spent);
+    if (fixed === 0) break;
+    if (before > 800 && fixed < Math.max(2, Math.floor(before / 200))) break;
   }
-  // Best effort: propagate once more and fill the rest empty so the instance
-  // is at least answered in format.
-  const partial = new Int8Array(p.width * p.height);
+  if (countUnknown(grid) === 0) {
+    if (verify(p, grid)) return grid;
+  } else if (rich) {
+    // A large remaining core is beyond this search; only spend real effort
+    // when probing has already shrunk the puzzle to a tractable core.
+    const unk = countUnknown(grid);
+    const dfsBudget = unk <= 400 ? 60000 : unk <= 800 ? 8000 : 0;
+    const solved = dfsBudget > 0 ? dfsFinish(p, grid, dfsBudget) : null;
+    if (solved && verify(p, solved)) return solved;
+  }
+  // Best effort: propagate once more and fill the rest empty, so the
+  // instance is at least answered in format.
+  const partial = new Int8Array(area);
   propagate(p, partial);
   for (let i = 0; i < partial.length; i++)
     if (partial[i] === UNKNOWN) partial[i] = EMPTY;
@@ -288,9 +381,7 @@ if (isMain) {
   const ids = readdirSync(I).sort();
   for (const id of ids) {
     const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-    const area = p.width * p.height;
-    const budget = 3000 + area * 10;
-    const grid = solvePuzzle(p, budget);
+    const grid = solvePuzzle(p);
     const lines: string[] = [];
     for (let r = 0; r < p.height; r++) {
       let s = '';
